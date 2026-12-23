@@ -32,13 +32,21 @@ async function apiFetch(req, env, url) {
     const {fullName,cnic,mobile,password}=data;
     if (typeof fullName!=='string'||fullName.trim().length<2||fullName.trim().length>100||!/^[0-9]{13}$/.test(cnic||'')||!/^3[0-9]{9}$/.test(mobile||'')||typeof password!=='string'||password.length<10||password.length>128)
       return json({error:'Name, 13-digit CNIC, mobile number and password (10+ characters) are required.'},400);
-    const id=crypto.randomUUID(), cHash=await digest(cnic), pHash=await passwordHash(password,id);
+    if(!env.TOKEN_SECRET)return json({error:'TOKEN_SECRET is missing. Add this Worker secret, then retry.'},503);
     try {
-      await env.DB.prepare('INSERT INTO users(id,full_name,cnic_hash,mobile,password_hash,created_at) VALUES(?,?,?,?,?,?)').bind(id,fullName.trim(),cHash,'+92'+mobile,pHash,new Date().toISOString()).run();
-      if(!env.TOKEN_SECRET)return json({error:'TOKEN_SECRET is missing. Add this Worker secret, then retry login.'},503);
+      const id=crypto.randomUUID();
+      const cHash=await digest(cnic);
+      const pHash=await passwordHash(password,id);
+      const normalizedMobile='+92'+mobile;
+      const exists=await env.DB.prepare('SELECT id FROM users WHERE cnic_hash=? OR mobile=?').bind(cHash,normalizedMobile).first();
+      if(exists)return json({error:'CNIC or mobile number is already registered.'},409);
+      await env.DB.prepare('INSERT INTO users(id,full_name,cnic_hash,mobile,password_hash,created_at) VALUES(?,?,?,?,?,?)').bind(id,fullName.trim(),cHash,normalizedMobile,pHash,new Date().toISOString()).run();
       const access=await token({sub:id,exp:Date.now()+86400000},env.TOKEN_SECRET);
       return json({ok:true,message:'Account created.',token:access},201);
-    } catch(e) { const exists=await env.DB.prepare('SELECT id FROM users WHERE cnic_hash=? OR mobile=?').bind(cHash,'+92'+mobile).first();return exists?json({error:'CNIC or mobile number is already registered.'},409):json({error:'Could not create account. Check the D1 users table schema.'},500); }
+    } catch(e) {
+      console.error('ETIHAD /api/register failed:', e?.stack || e);
+      return json({error:'Registration failed on the server. Check Worker Logs for ETIHAD /api/register failed.'},500);
+    }
   }
   if (url.pathname === '/api/login') {
     const {identity,password}=data;if(!identity||!password)return json({error:'Enter your mobile/CNIC and password.'},400);
